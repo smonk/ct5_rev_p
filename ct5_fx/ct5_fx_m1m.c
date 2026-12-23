@@ -77,6 +77,7 @@ uint32_t m1m_event_freeze_button_is_held( void );
 uint32_t m1m_event_n_switch_has_changed( void );
 uint32_t m1m_event_buffer_size_has_changed( void );
 uint32_t m1m_event_exit_requested( void );
+uint32_t m1m_event_no_read_heads_in_collision_zone( void );
 
 void m1m_helper_zero_buffer( hope_dsp_buffer_struct * input );
 void m1m_helper_copy_buffer( hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output);
@@ -85,7 +86,8 @@ void m1m_helper_block_length_fade_out( hope_dsp_buffer_struct *output );
 void m1m_helper_wet_dry_mix( hope_dsp_buffer_struct * input_dry, float dry_gain, hope_dsp_buffer_struct * input_wet, float wet_gain, hope_dsp_buffer_struct * output );
 void m1m_helper_add_two_dsp_buffers( hope_dsp_buffer_struct * input_1, hope_dsp_buffer_struct * input_2, hope_dsp_buffer_struct * output );
 void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output );
-
+void m1m_helper_fix_hold_mode_artifact( ct5_buffer_t * buf );
+void m1m_helper_ct5_algo_hold_mode( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output );
 
 static state_function_pointer_t link_0_sfp = {0};
 // state_function_pointer_t link_1_sfp = {0};
@@ -183,6 +185,7 @@ void ct5_fx_m1m_init( void )
             bufs[i]->m1m_variables->current_output_volume[j] = 0.0;
             bufs[i]->m1m_variables->desired_output_volume[j] = 0.0;
 
+			bufs[i]->m1m_variables->read_head_in_collision_zone[j] = 0;
             switch(j)
             {
                 case 0:
@@ -394,7 +397,7 @@ state_function_pointer_t m1m_state_overdub( hope_dsp_buffer_struct * input, hope
 
 	state_function_pointer_t sfp;
 	
-	if( m1m_event_freeze_button_is_held( ) == 1 )
+	if( m1m_event_freeze_button_is_held( ) == 1  && m1m_event_no_read_heads_in_collision_zone( ) == 1 )
 	{
 		sfp.next_state = m1m_state_overdub_to_holding;
 		return sfp;
@@ -436,23 +439,26 @@ state_function_pointer_t m1m_state_overdub_to_exit( hope_dsp_buffer_struct * inp
 state_function_pointer_t m1m_state_overdub_to_holding( hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
 {
 	// in this state you keep running the base algo but
-	// feedback should be set to 1.
-	// the write head is faded out
+	// feedback should be set to 0 so teh feedback heads fade out
+	// the write head is also faded out
 
-	// the write head face can be achieved by faing out the input buffer
 	bufs[m1m_link_n_processing]->m1m_variables->desired_write_head_volume = 0.0f;
 
-	// somehow we need to set the goal feedback to 0.
     for( uint32_t j = 0; j < CT5_M1M_N_READ_HEADS; j++ )
     {
-        bufs[m1m_link_n_processing]->m1m_variables->current_feedback_volume[j] = 0.0f;
+        bufs[m1m_link_n_processing]->m1m_variables->desired_feedback_volume_override[j] = 0.0f;
         bufs[m1m_link_n_processing]->m1m_variables->use_feedback_volume_override[j] = 1;	
     }
 
+	//let the algo know we are in hold mode, although i dont think this matters in teh december fix
 	bufs[m1m_link_n_processing]->m1m_variables->hold_mode = 1;	
 
-	// then run the algo
+	// then run the algo, the feedback will fade out and the write head will fade out
 	m1m_helper_ct5_algo( bufs[m1m_link_n_processing], input, output );
+
+	// now we need to edit the audio in the buffer to remove the artifact that will created by stopping the write head.
+	// this is done by applying an envelope of dsp block legth to the memory starting at muted from where the write head is at this moment.
+	m1m_helper_fix_hold_mode_artifact( bufs[m1m_link_n_processing] );
 
 	state_function_pointer_t sfp;
 	sfp.next_state = m1m_state_holding;
@@ -468,7 +474,7 @@ state_function_pointer_t m1m_state_holding( hope_dsp_buffer_struct * input, hope
 	// somehow set the goal feedback to 1
 
 	// then run the algo
-	m1m_helper_ct5_algo( bufs[m1m_link_n_processing], input, output );
+	m1m_helper_ct5_algo_hold_mode( bufs[m1m_link_n_processing], input, output );
 
 	//the even to to leave is the hold switch was released
 
@@ -496,24 +502,26 @@ state_function_pointer_t m1m_state_holding_to_overdub( hope_dsp_buffer_struct * 
 {
 	// fade back in the write head and also let the feedback goal go back to the pot setting
 
-	// fade back in the write head volume
-	bufs[m1m_link_n_processing]->m1m_variables->desired_write_head_volume = 1.0f;
+
 	// somehow deal with feedback value
     
 	for( uint32_t j = 0; j < CT5_M1M_N_READ_HEADS; j++ )
     {
-        bufs[m1m_link_n_processing]->m1m_variables->use_feedback_volume_override[j] = 1;	
+        bufs[m1m_link_n_processing]->m1m_variables->use_feedback_volume_override[j] = 0;	
     }
+	// fade back in the write head volume
+	bufs[m1m_link_n_processing]->m1m_variables->desired_write_head_volume = 1.0f;
 
-	for( uint32_t j = 0; j <= bufs[m1m_link_n_processing]->m1m_variables->current_n; j++ )
-	{
-        bufs[m1m_link_n_processing]->m1m_variables->use_feedback_volume_override[j] = 0;			
-	}
+
+	// for( uint32_t j = 0; j <= bufs[m1m_link_n_processing]->m1m_variables->current_n; j++ )
+	// {
+    //     bufs[m1m_link_n_processing]->m1m_variables->use_feedback_volume_override[j] = 0;			
+	// }
+	bufs[m1m_link_n_processing]->m1m_variables->hold_mode = 0;	
 
 	// then run the algo
 	m1m_helper_ct5_algo( bufs[m1m_link_n_processing], input, output );
-
-	bufs[m1m_link_n_processing]->m1m_variables->hold_mode = 0;	
+	
 
 	// then return to overdub
 	state_function_pointer_t sfp;
@@ -680,6 +688,7 @@ state_function_pointer_t m1m_state_exit( hope_dsp_buffer_struct * input, hope_ds
 	return sfp;
 }
 
+
 // ███████╗██╗   ██╗███████╗███╗   ██╗████████╗███████╗
 // ██╔════╝██║   ██║██╔════╝████╗  ██║╚══██╔══╝██╔════╝
 // █████╗  ██║   ██║█████╗  ██╔██╗ ██║   ██║   ███████╗
@@ -727,6 +736,19 @@ uint32_t m1m_event_exit_requested( )
 	// }
 	return 0;
 }
+
+uint32_t m1m_event_no_read_heads_in_collision_zone()
+{
+	for( uint32_t i = 0; i < CT5_M1M_N_READ_HEADS; i++)
+	{
+		if( bufs[m1m_link_n_processing]->m1m_variables->read_head_in_collision_zone[i] == 1 )
+		{
+			return 0;
+		}
+	}
+	return 1;
+}
+
 
 // ██╗  ██╗███████╗██╗     ██████╗ ███████╗██████╗ ███████╗
 // ██║  ██║██╔════╝██║     ██╔══██╗██╔════╝██╔══██╗██╔════╝
@@ -807,9 +829,10 @@ void m1m_helper_add_two_dsp_buffers( hope_dsp_buffer_struct * input_1, hope_dsp_
 	}
 }
 
-void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
+void m1m_helper_fix_hold_mode_artifact( ct5_buffer_t * buf )
 {
-	//we need to pre caclulate the write head address vector so that we can do proper collision detecion
+	//starting from the current write head address, apply an envelope of dsp block length to the memory
+	//this will remove the artifact that will be created by stopping the write head
 	uint32_t write_head_address_vector[ HOPE_DSP_BUFFER_SIZE ];
 
 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
@@ -817,8 +840,39 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
 		write_head_address_vector[i] =  ( ( i + buf->integer_write_head_address) % buf->m1m_variables->current_buffer_size );
 	}
 
-	buf->integer_write_head_address = 
-		( buf->integer_write_head_address + HOPE_DSP_BUFFER_SIZE ) % buf->m1m_variables->current_buffer_size;
+	float increment = 1.0f / HOPE_DSP_BUFFER_SIZE;
+	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	{
+		*((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) *= ( increment * i );
+		*((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) *= ( increment * i );
+		// *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) *= 0;
+		// *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) *= 0;
+	}
+}
+
+void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
+{
+	//we need to pre caclulate the write head address vector so that we can do proper collision detecion
+	uint32_t write_head_address_vector[ HOPE_DSP_BUFFER_SIZE ];
+
+	// if( buf->m1m_variables->hold_mode == 1 )
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		write_head_address_vector[i] = buf->integer_write_head_address;
+	// 	}
+	// }
+	// else
+	// {
+		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+		{
+			write_head_address_vector[i] =  ( ( i + buf->integer_write_head_address) % buf->m1m_variables->current_buffer_size );
+
+		}
+		buf->integer_write_head_address = 
+			( buf->integer_write_head_address + HOPE_DSP_BUFFER_SIZE ) % buf->m1m_variables->current_buffer_size;
+	// }
+
 
 	// static float temp_dir = 1.0;
 	//next calculate the read address vector using dir
@@ -863,14 +917,17 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
 
 
 	//next calculate the read head volume based on collision detection	
-	float collision_zone_size = 100.0;
-	float dead_zone_distance = 5.0;
+	float collision_zone_size = 500.0;
+	float dead_zone_distance = 0;
 	float read_head_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
 
+
+	uint32_t temp_in_collision_zone;
     for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
     {
-        if( buf->m1m_variables->hold_mode == 0 )
-        {
+        // if( buf->m1m_variables->hold_mode == 0 )
+        // {
+		temp_in_collision_zone = 1;
             for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
             {
                 float address_difference = fabs(read_head_address_vector[j][i] - (float)write_head_address_vector[i]);
@@ -881,7 +938,10 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
                 else if(  address_difference  < collision_zone_size )
                 {
                     // read_head_volume_vector[i] = address_difference/collision_zone_size;
-                    read_head_volume_vector[j][i] = (address_difference - dead_zone_distance) / (collision_zone_size - dead_zone_distance);
+					float t = address_difference / collision_zone_size;
+					t = t * t * ( 3.0f - 2.0f * t );
+					read_head_volume_vector[j][i] = t;
+                   // read_head_volume_vector[j][i] = (address_difference - dead_zone_distance) / (collision_zone_size - dead_zone_distance);
 
                 }
                 else if ( address_difference > buf->m1m_variables->current_buffer_size - dead_zone_distance )
@@ -891,22 +951,27 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
                 else if ( address_difference > buf->m1m_variables->current_buffer_size - collision_zone_size )
                 {
                     // read_head_volume_vector[i] = (buf->buffer_size - address_difference)/collision_zone_size;
-                    read_head_volume_vector[j][i] = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+					float t = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+					t = t * t * ( 3.0f - 2.0f * t );	
+					read_head_volume_vector[j][i] = t;			
+                    // read_head_volume_vector[j][i] = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
                 }
                 else
                 {
                     read_head_volume_vector[j][i] = 1.0;
+                    temp_in_collision_zone = 0;
                 }
 
             }
-        }
-        else
-        {
-            for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
-            {
-                read_head_volume_vector[j][i] = 1.0;
-            }
-        }
+			buf->m1m_variables->read_head_in_collision_zone[j] = temp_in_collision_zone;
+			// }
+        // else
+        // {
+        //     for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+        //     {
+        //         read_head_volume_vector[j][i] = 1.0;
+        //     }
+        // }
 
     }
 
@@ -928,23 +993,23 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
 	}
 	buf->m1m_variables->current_write_head_volume = write_head_volume_vector[HOPE_DSP_BUFFER_SIZE - 1];
 
-	//the hold_volume_vector is 1 - write_head_volume_vector
-	float hold_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
-	if( buf->m1m_variables->hold_mode)
-	{
-		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
-		{
-			hold_volume_vector[i] = 1.0 - write_head_volume_vector[i];
-		}
+	// //the hold_volume_vector is 1 - write_head_volume_vector
+	// float hold_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+	// if( buf->m1m_variables->hold_mode)
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		hold_volume_vector[i] = 1.0 - write_head_volume_vector[i];
+	// 	}
 
-	}
-	else
-	{
-		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
-		{
-			hold_volume_vector[i] = 0;
-		}
-	}
+	// }
+	// else
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		hold_volume_vector[i] = 0;
+	// 	}
+	// }
 
 	//calculate the feedback volume vector
 	float feedback_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
@@ -1076,14 +1141,14 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
         //now write
         *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) = 
             temp_feedback_sum_left
-            + input->left_channel_buffer[i] * write_head_volume_vector[i]
-            + *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) * hold_volume_vector[i];
+            + input->left_channel_buffer[i] * write_head_volume_vector[i];
+            // + *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) * hold_volume_vector[i];
             
 
-        *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) =
+        *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) = 
             temp_feedback_sum_right
-            + input->right_channel_buffer[i] * write_head_volume_vector[i]
-            + *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) * hold_volume_vector[i];
+            + input->right_channel_buffer[i] * write_head_volume_vector[i];
+            // + *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) * hold_volume_vector[i];
     
 
     }
@@ -1135,3 +1200,958 @@ void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, ho
 	//the end?
 
 }
+
+
+void m1m_helper_ct5_algo_hold_mode( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
+{
+	//we need to pre caclulate the write head address vector so that we can do proper collision detecion
+	uint32_t write_head_address_vector[ HOPE_DSP_BUFFER_SIZE ];
+
+	// if( buf->m1m_variables->hold_mode == 1 )
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		write_head_address_vector[i] = buf->integer_write_head_address;
+	// 	}
+	// }
+	// else
+	// {
+		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+		{
+			write_head_address_vector[i] =  ( ( i + buf->integer_write_head_address) % buf->m1m_variables->current_buffer_size );
+
+		}
+		// buf->integer_write_head_address = 
+		// 	( buf->integer_write_head_address + HOPE_DSP_BUFFER_SIZE ) % buf->m1m_variables->current_buffer_size;
+	// }
+
+
+	// static float temp_dir = 1.0;
+	//next calculate the read address vector using dir
+	// buf->desired_dir = buf->m1m_variables->desired_dir; 
+	float read_head_address_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+    for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+    {
+        for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+        {
+            if( fabs(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j]) > buf->dir_increment )
+            {
+                if(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j] > 0)
+                {
+                    buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] + buf->dir_increment;
+                }
+                else
+                {
+                    buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] - buf->dir_increment;
+                }
+            }
+            else
+            {
+                buf->m1m_variables->current_dir[j] = buf->m1m_variables->desired_dir[j];
+            }
+            
+            buf->m1m_variables->float_read_head_address[j] += buf->m1m_variables->current_dir[j];
+
+            if( buf->m1m_variables->float_read_head_address[j] > buf->m1m_variables->current_buffer_size )
+            {
+                buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] - buf->m1m_variables->current_buffer_size;
+            }
+
+            if( buf->m1m_variables->float_read_head_address[j] < 0 )
+            {
+                buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] + buf->m1m_variables->current_buffer_size;
+            }
+
+            read_head_address_vector[j][i] = buf->m1m_variables->float_read_head_address[j];
+        }
+
+    }
+
+
+	//next calculate the read head volume based on collision detection	
+	float collision_zone_size = 500.0;
+	float dead_zone_distance = 0;
+	float read_head_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+    for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+    {
+        // if( buf->m1m_variables->hold_mode == 0 )
+        // {
+            for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+            {
+                // float address_difference = fabs(read_head_address_vector[j][i] - (float)write_head_address_vector[i]);
+                // if( address_difference < dead_zone_distance )
+                // {
+                //     read_head_volume_vector[j][i] = 0.0;
+                // }
+                // else if(  address_difference  < collision_zone_size )
+                // {
+                //     // read_head_volume_vector[i] = address_difference/collision_zone_size;
+				// 	float t = address_difference / collision_zone_size;
+				// 	t = t * t * ( 3.0f - 2.0f * t );
+				// 	read_head_volume_vector[j][i] = t;
+                //    // read_head_volume_vector[j][i] = (address_difference - dead_zone_distance) / (collision_zone_size - dead_zone_distance);
+
+                // }
+                // else if ( address_difference > buf->m1m_variables->current_buffer_size - dead_zone_distance )
+                // {
+                //     read_head_volume_vector[j][i] = 0.0;
+                // }
+                // else if ( address_difference > buf->m1m_variables->current_buffer_size - collision_zone_size )
+                // {
+                //     // read_head_volume_vector[i] = (buf->buffer_size - address_difference)/collision_zone_size;
+				// 	float t = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+				// 	t = t * t * ( 3.0f - 2.0f * t );	
+				// 	read_head_volume_vector[j][i] = t;			
+                //     // read_head_volume_vector[j][i] = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+                // }
+                // else
+                {
+                    read_head_volume_vector[j][i] = 1.0;
+                }
+
+            // }
+        }
+        // else
+        // {
+        //     for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+        //     {
+        //         read_head_volume_vector[j][i] = 1.0;
+        //     }
+        // }
+
+    }
+
+	//calculate the write head volume vector
+	float write_head_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+	float temp_wh_increment = ( buf->m1m_variables->desired_write_head_volume - buf->m1m_variables->current_write_head_volume )/HOPE_DSP_BUFFER_SIZE;
+	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	{
+		// write_head_volume_vector[i] = buf->m1m_variables->current_write_head_volume + ((i + 1) * temp_wh_increment);
+		// //clamp the value between 0 and 1
+		// if( write_head_volume_vector[i] > 1.0 )
+		// {
+		// 	write_head_volume_vector[i] = 1.0;
+		// }
+		// else if( write_head_volume_vector[i] < 0.0 )
+		// {
+			write_head_volume_vector[i] = 0.0;
+		// }
+	}
+	buf->m1m_variables->current_write_head_volume = write_head_volume_vector[HOPE_DSP_BUFFER_SIZE - 1];
+
+	// //the hold_volume_vector is 1 - write_head_volume_vector
+	// float hold_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+	// if( buf->m1m_variables->hold_mode)
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		hold_volume_vector[i] = 1.0 - write_head_volume_vector[i];
+	// 	}
+
+	// }
+	// else
+	// {
+	// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+	// 	{
+	// 		hold_volume_vector[i] = 0;
+	// 	}
+	// }
+
+	//calculate the feedback volume vector
+	float feedback_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+	float temp_desired_feedback_volume[ CT5_M1M_N_READ_HEADS ];
+    for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+    {
+        temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume[j];
+        if( buf->m1m_variables->use_feedback_volume_override[j] )
+        {
+            temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume_override[j];
+        }
+    }
+
+	// if( buf->m1m_variables->use_feedback_volume_override )
+	// {
+	// 	temp_desired_feedback_volume = buf->m1m_variables->desired_feedback_volume_override;
+	// }
+	float temp_fb_increment[ CT5_M1M_N_READ_HEADS ];
+    for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+    {
+        temp_fb_increment[j] = ( temp_desired_feedback_volume[j] - buf->m1m_variables->current_feedback_volume[j] )/HOPE_DSP_BUFFER_SIZE;       
+    }
+
+    for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+    {
+        for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+        {
+            feedback_volume_vector[j][i] = buf->m1m_variables->current_feedback_volume[j] + ((i + 1) * temp_fb_increment[j]);
+            //clamp the value between 0 and 1
+            if( feedback_volume_vector[j][i] > 1.0 )
+            {
+                feedback_volume_vector[j][i] = 1.0;
+            }
+            else if( feedback_volume_vector[j][i] < 0.0 )
+            {
+                feedback_volume_vector[j][i] = 0.0;
+            }
+        }
+        buf->m1m_variables->current_feedback_volume[j] = feedback_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+    }
+
+	//now we need the actual audio signals
+	//use linear interpolation to assemble read data
+	float read_head_data_left[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+	float read_head_data_right[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+    float temp_feedback_sum_left = 0;
+    float temp_feedback_sum_right = 0;
+    float alpha, beta;
+	uint32_t low_address, high_address;
+    for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+    {
+        temp_feedback_sum_left = 0;
+        temp_feedback_sum_right = 0;
+
+        for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+        {
+            low_address = (uint32_t)read_head_address_vector[j][i];
+            high_address = (uint32_t)read_head_address_vector[j][i] + 1;
+            if( high_address >= buf->m1m_variables->current_buffer_size )
+            {
+                high_address = high_address - buf->m1m_variables->current_buffer_size;
+            }
+
+            alpha = read_head_address_vector[j][i] - low_address;
+            beta = 1.0 - alpha;
+
+            read_head_data_left[j][i] = 
+                    beta * (*(low_address + buf->left_channel_physical_memory_start_address)) 
+                + 	alpha * (*((high_address + buf->left_channel_physical_memory_start_address))) ;
+        
+            read_head_data_left[j][i] *= read_head_volume_vector[j][i];
+
+            temp_feedback_sum_left += read_head_data_left[j][i] * feedback_volume_vector[j][i];
+
+            read_head_data_right[j][i] = 
+            beta * (*(low_address + buf->right_channel_physical_memory_start_address))
+            + 	alpha * (*((high_address + buf->right_channel_physical_memory_start_address))) ;
+            
+            read_head_data_right[j][i] *= read_head_volume_vector[j][i];
+            
+            temp_feedback_sum_right += read_head_data_right[j][i] * feedback_volume_vector[j][i];
+
+        }
+		//add the hpf and lpf here
+		//the hpf is mostly to eliminate the dc offset and sub audio frequencies
+	
+		temp_feedback_sum_left = biquad_process_sample( & left_channel_20Hz_hpf_biquad, temp_feedback_sum_left );
+		temp_feedback_sum_right = biquad_process_sample( & right_channel_20Hz_hpf_biquad, temp_feedback_sum_right );
+
+		//the lpf is to make it so the echoes shifting up dont get too piercing
+		temp_feedback_sum_left = biquad_process_sample( & left_channel_shrill_lpf_biquad, temp_feedback_sum_left );
+		temp_feedback_sum_right = biquad_process_sample( & right_channel_shrill_lpf_biquad, temp_feedback_sum_right );
+        
+		//the compressor (one style)
+        // temp_feedback_sum_left *= 0.33333334f;
+        // float temp_cubed = temp_feedback_sum_left * temp_feedback_sum_left * temp_feedback_sum_left;
+        // temp_feedback_sum_left = ( 1.5f * temp_feedback_sum_left ) - ( 0.5f * temp_cubed );
+	    
+        // temp_feedback_sum_right *= 0.33333334f;
+        // temp_cubed = temp_feedback_sum_right * temp_feedback_sum_right * temp_feedback_sum_right;
+        // temp_feedback_sum_right = ( 1.5f * temp_feedback_sum_right ) - ( 0.5f * temp_cubed );
+
+		//another type of soft clip
+		float drive = 1;
+
+		temp_feedback_sum_left = ( temp_feedback_sum_left * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_left) );
+		temp_feedback_sum_right = ( temp_feedback_sum_right * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_right) );
+
+		//clamp at +1 and -1
+		if( temp_feedback_sum_left > 1.0f )
+		{
+			temp_feedback_sum_left = 1.0f;
+		}
+		else if( temp_feedback_sum_left < -1.0f )
+		{
+			temp_feedback_sum_left = -1.0f;
+		}
+		if( temp_feedback_sum_right > 1.0f )
+		{
+			temp_feedback_sum_right = 1.0f;
+		}
+		else if( temp_feedback_sum_right < -1.0f )
+		{
+			temp_feedback_sum_right = -1.0f;
+		}
+
+        //now write
+        // *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) = 
+        //     temp_feedback_sum_left
+        //     + input->left_channel_buffer[i] * write_head_volume_vector[i];
+        //     // + *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) * hold_volume_vector[i];
+            
+
+        // *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) = 
+        //     temp_feedback_sum_right
+        //     + input->right_channel_buffer[i] * write_head_volume_vector[i];
+        //     // + *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) * hold_volume_vector[i];
+    
+
+    }
+
+	//prepare the output
+	float output_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+	float temp_op_increment[ CT5_M1M_N_READ_HEADS ];
+    
+    for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ ) 
+    {
+        temp_op_increment[j] = ( buf->m1m_variables->desired_output_volume[j] - buf->m1m_variables->current_output_volume[j] )/HOPE_DSP_BUFFER_SIZE;
+    }
+    
+    for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+    {
+        for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+        {
+            output_volume_vector[j][i] = 
+                buf->m1m_variables->current_output_volume[j] + ((i + 1) * temp_op_increment[j]);
+            //clamp the value between 0 and 1
+            if( output_volume_vector[j][i] > 1.0 )
+            {
+                output_volume_vector[j][i] = 1.0;
+            }
+            else if( output_volume_vector[j][i] < 0.0 )
+            {
+                output_volume_vector[j][i] = 0.0;
+            }
+        }
+        buf->m1m_variables->current_output_volume[j] = output_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+    }
+
+    float temp_output_left = 0;
+    float temp_output_right = 0;
+	for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+	{
+        temp_output_left = 0;
+        temp_output_right = 0;
+        for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+        {
+            temp_output_left += read_head_data_left[j][i] * output_volume_vector[j][i];
+            temp_output_right += read_head_data_right[j][i] * output_volume_vector[j][i];
+        }
+		output->left_channel_buffer[i] = temp_output_left;
+		output->right_channel_buffer[i] = temp_output_right;
+	}
+
+	//the end?
+}
+
+
+//ok version
+// void m1m_helper_ct5_algo( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
+// {
+// 	//we need to pre caclulate the write head address vector so that we can do proper collision detecion
+// 	uint32_t write_head_address_vector[ HOPE_DSP_BUFFER_SIZE ];
+
+// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 	{
+// 		write_head_address_vector[i] =  ( ( i + buf->integer_write_head_address) % buf->m1m_variables->current_buffer_size );
+// 	}
+
+// 	buf->integer_write_head_address = 
+// 		( buf->integer_write_head_address + HOPE_DSP_BUFFER_SIZE ) % buf->m1m_variables->current_buffer_size;
+
+// 	// static float temp_dir = 1.0;
+// 	//next calculate the read address vector using dir
+// 	// buf->desired_dir = buf->m1m_variables->desired_dir; 
+// 	float read_head_address_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+//     for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+//     {
+//         for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//         {
+//             if( fabs(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j]) > buf->dir_increment )
+//             {
+//                 if(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j] > 0)
+//                 {
+//                     buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] + buf->dir_increment;
+//                 }
+//                 else
+//                 {
+//                     buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] - buf->dir_increment;
+//                 }
+//             }
+//             else
+//             {
+//                 buf->m1m_variables->current_dir[j] = buf->m1m_variables->desired_dir[j];
+//             }
+            
+//             buf->m1m_variables->float_read_head_address[j] += buf->m1m_variables->current_dir[j];
+
+//             if( buf->m1m_variables->float_read_head_address[j] > buf->m1m_variables->current_buffer_size )
+//             {
+//                 buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] - buf->m1m_variables->current_buffer_size;
+//             }
+
+//             if( buf->m1m_variables->float_read_head_address[j] < 0 )
+//             {
+//                 buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] + buf->m1m_variables->current_buffer_size;
+//             }
+
+//             read_head_address_vector[j][i] = buf->m1m_variables->float_read_head_address[j];
+//         }
+
+//     }
+
+
+// 	//next calculate the read head volume based on collision detection	
+// 	float collision_zone_size = 500.0;
+// 	float dead_zone_distance = 0;
+// 	float read_head_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+//     for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+//     {
+//         if( buf->m1m_variables->hold_mode == 0 )
+//         {
+//             for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//             {
+//                 float address_difference = fabs(read_head_address_vector[j][i] - (float)write_head_address_vector[i]);
+//                 if( address_difference < dead_zone_distance )
+//                 {
+//                     read_head_volume_vector[j][i] = 0.0;
+//                 }
+//                 else if(  address_difference  < collision_zone_size )
+//                 {
+//                     // read_head_volume_vector[i] = address_difference/collision_zone_size;
+// 					float t = address_difference / collision_zone_size;
+// 					t = t * t * ( 3.0f - 2.0f * t );
+// 					read_head_volume_vector[j][i] = t;
+//                    // read_head_volume_vector[j][i] = (address_difference - dead_zone_distance) / (collision_zone_size - dead_zone_distance);
+
+//                 }
+//                 else if ( address_difference > buf->m1m_variables->current_buffer_size - dead_zone_distance )
+//                 {
+//                     read_head_volume_vector[j][i] = 0.0;
+//                 }
+//                 else if ( address_difference > buf->m1m_variables->current_buffer_size - collision_zone_size )
+//                 {
+//                     // read_head_volume_vector[i] = (buf->buffer_size - address_difference)/collision_zone_size;
+// 					float t = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+// 					t = t * t * ( 3.0f - 2.0f * t );	
+// 					read_head_volume_vector[j][i] = t;			
+//                     // read_head_volume_vector[j][i] = ( buf->m1m_variables->current_buffer_size - address_difference - dead_zone_distance )/(collision_zone_size - dead_zone_distance);
+//                 }
+//                 else
+//                 {
+//                     read_head_volume_vector[j][i] = 1.0;
+//                 }
+
+//             }
+//         }
+//         else
+//         {
+//             for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//             {
+//                 read_head_volume_vector[j][i] = 1.0;
+//             }
+//         }
+
+//     }
+
+// 	//calculate the write head volume vector
+// 	float write_head_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+// 	float temp_wh_increment = ( buf->m1m_variables->desired_write_head_volume - buf->m1m_variables->current_write_head_volume )/HOPE_DSP_BUFFER_SIZE;
+// 	for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 	{
+// 		write_head_volume_vector[i] = buf->m1m_variables->current_write_head_volume + ((i + 1) * temp_wh_increment);
+// 		//clamp the value between 0 and 1
+// 		if( write_head_volume_vector[i] > 1.0 )
+// 		{
+// 			write_head_volume_vector[i] = 1.0;
+// 		}
+// 		else if( write_head_volume_vector[i] < 0.0 )
+// 		{
+// 			write_head_volume_vector[i] = 0.0;
+// 		}
+// 	}
+// 	buf->m1m_variables->current_write_head_volume = write_head_volume_vector[HOPE_DSP_BUFFER_SIZE - 1];
+
+// 	//the hold_volume_vector is 1 - write_head_volume_vector
+// 	float hold_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+// 	if( buf->m1m_variables->hold_mode)
+// 	{
+// 		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 		{
+// 			hold_volume_vector[i] = 1.0 - write_head_volume_vector[i];
+// 		}
+
+// 	}
+// 	else
+// 	{
+// 		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 		{
+// 			hold_volume_vector[i] = 0;
+// 		}
+// 	}
+
+// 	//calculate the feedback volume vector
+// 	float feedback_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float temp_desired_feedback_volume[ CT5_M1M_N_READ_HEADS ];
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume[j];
+//         if( buf->m1m_variables->use_feedback_volume_override[j] )
+//         {
+//             temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume_override[j];
+//         }
+//     }
+
+// 	// if( buf->m1m_variables->use_feedback_volume_override )
+// 	// {
+// 	// 	temp_desired_feedback_volume = buf->m1m_variables->desired_feedback_volume_override;
+// 	// }
+// 	float temp_fb_increment[ CT5_M1M_N_READ_HEADS ];
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         temp_fb_increment[j] = ( temp_desired_feedback_volume[j] - buf->m1m_variables->current_feedback_volume[j] )/HOPE_DSP_BUFFER_SIZE;       
+//     }
+
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+//         {
+//             feedback_volume_vector[j][i] = buf->m1m_variables->current_feedback_volume[j] + ((i + 1) * temp_fb_increment[j]);
+//             //clamp the value between 0 and 1
+//             if( feedback_volume_vector[j][i] > 1.0 )
+//             {
+//                 feedback_volume_vector[j][i] = 1.0;
+//             }
+//             else if( feedback_volume_vector[j][i] < 0.0 )
+//             {
+//                 feedback_volume_vector[j][i] = 0.0;
+//             }
+//         }
+//         buf->m1m_variables->current_feedback_volume[j] = feedback_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+//     }
+
+// 	//now we need the actual audio signals
+// 	//use linear interpolation to assemble read data
+// 	float read_head_data_left[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float read_head_data_right[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+//     float temp_feedback_sum_left = 0;
+//     float temp_feedback_sum_right = 0;
+//     float alpha, beta;
+// 	uint32_t low_address, high_address;
+//     for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//     {
+//         temp_feedback_sum_left = 0;
+//         temp_feedback_sum_right = 0;
+
+//         for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//         {
+//             low_address = (uint32_t)read_head_address_vector[j][i];
+//             high_address = (uint32_t)read_head_address_vector[j][i] + 1;
+//             if( high_address >= buf->m1m_variables->current_buffer_size )
+//             {
+//                 high_address = high_address - buf->m1m_variables->current_buffer_size;
+//             }
+
+//             alpha = read_head_address_vector[j][i] - low_address;
+//             beta = 1.0 - alpha;
+
+//             read_head_data_left[j][i] = 
+//                     beta * (*(low_address + buf->left_channel_physical_memory_start_address)) 
+//                 + 	alpha * (*((high_address + buf->left_channel_physical_memory_start_address))) ;
+        
+//             read_head_data_left[j][i] *= read_head_volume_vector[j][i];
+
+//             temp_feedback_sum_left += read_head_data_left[j][i] * feedback_volume_vector[j][i];
+
+//             read_head_data_right[j][i] = 
+//             beta * (*(low_address + buf->right_channel_physical_memory_start_address))
+//             + 	alpha * (*((high_address + buf->right_channel_physical_memory_start_address))) ;
+            
+//             read_head_data_right[j][i] *= read_head_volume_vector[j][i];
+            
+//             temp_feedback_sum_right += read_head_data_right[j][i] * feedback_volume_vector[j][i];
+
+//         }
+// 		//add the hpf and lpf here
+// 		//the hpf is mostly to eliminate the dc offset and sub audio frequencies
+	
+// 		temp_feedback_sum_left = biquad_process_sample( & left_channel_20Hz_hpf_biquad, temp_feedback_sum_left );
+// 		temp_feedback_sum_right = biquad_process_sample( & right_channel_20Hz_hpf_biquad, temp_feedback_sum_right );
+
+// 		//the lpf is to make it so the echoes shifting up dont get too piercing
+// 		temp_feedback_sum_left = biquad_process_sample( & left_channel_shrill_lpf_biquad, temp_feedback_sum_left );
+// 		temp_feedback_sum_right = biquad_process_sample( & right_channel_shrill_lpf_biquad, temp_feedback_sum_right );
+        
+// 		//the compressor (one style)
+//         // temp_feedback_sum_left *= 0.33333334f;
+//         // float temp_cubed = temp_feedback_sum_left * temp_feedback_sum_left * temp_feedback_sum_left;
+//         // temp_feedback_sum_left = ( 1.5f * temp_feedback_sum_left ) - ( 0.5f * temp_cubed );
+	    
+//         // temp_feedback_sum_right *= 0.33333334f;
+//         // temp_cubed = temp_feedback_sum_right * temp_feedback_sum_right * temp_feedback_sum_right;
+//         // temp_feedback_sum_right = ( 1.5f * temp_feedback_sum_right ) - ( 0.5f * temp_cubed );
+
+// 		//another type of soft clip
+// 		float drive = 1;
+
+// 		temp_feedback_sum_left = ( temp_feedback_sum_left * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_left) );
+// 		temp_feedback_sum_right = ( temp_feedback_sum_right * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_right) );
+
+// 		//clamp at +1 and -1
+// 		if( temp_feedback_sum_left > 1.0f )
+// 		{
+// 			temp_feedback_sum_left = 1.0f;
+// 		}
+// 		else if( temp_feedback_sum_left < -1.0f )
+// 		{
+// 			temp_feedback_sum_left = -1.0f;
+// 		}
+// 		if( temp_feedback_sum_right > 1.0f )
+// 		{
+// 			temp_feedback_sum_right = 1.0f;
+// 		}
+// 		else if( temp_feedback_sum_right < -1.0f )
+// 		{
+// 			temp_feedback_sum_right = -1.0f;
+// 		}
+
+//         //now write
+//         *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) = 
+//             temp_feedback_sum_left
+//             + input->left_channel_buffer[i] * write_head_volume_vector[i]
+//             + *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) * hold_volume_vector[i];
+            
+
+//         *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) =
+//             temp_feedback_sum_right
+//             + input->right_channel_buffer[i] * write_head_volume_vector[i]
+//             + *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) * hold_volume_vector[i];
+    
+
+//     }
+
+// 	//prepare the output
+// 	float output_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float temp_op_increment[ CT5_M1M_N_READ_HEADS ];
+    
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ ) 
+//     {
+//         temp_op_increment[j] = ( buf->m1m_variables->desired_output_volume[j] - buf->m1m_variables->current_output_volume[j] )/HOPE_DSP_BUFFER_SIZE;
+//     }
+    
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//         {
+//             output_volume_vector[j][i] = 
+//                 buf->m1m_variables->current_output_volume[j] + ((i + 1) * temp_op_increment[j]);
+//             //clamp the value between 0 and 1
+//             if( output_volume_vector[j][i] > 1.0 )
+//             {
+//                 output_volume_vector[j][i] = 1.0;
+//             }
+//             else if( output_volume_vector[j][i] < 0.0 )
+//             {
+//                 output_volume_vector[j][i] = 0.0;
+//             }
+//         }
+//         buf->m1m_variables->current_output_volume[j] = output_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+//     }
+
+//     float temp_output_left = 0;
+//     float temp_output_right = 0;
+// 	for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+// 	{
+//         temp_output_left = 0;
+//         temp_output_right = 0;
+//         for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//         {
+//             temp_output_left += read_head_data_left[j][i] * output_volume_vector[j][i];
+//             temp_output_right += read_head_data_right[j][i] * output_volume_vector[j][i];
+//         }
+// 		output->left_channel_buffer[i] = temp_output_left;
+// 		output->right_channel_buffer[i] = temp_output_right;
+// 	}
+
+// 	//the end?
+
+// }
+
+// void m1m_helper_ct5_algo_hold_mode( ct5_buffer_t * buf, hope_dsp_buffer_struct * input, hope_dsp_buffer_struct * output )
+// {
+// 	// assume all memory is save to read with no artifact. 
+// 	// try removing the write head enitrely.
+
+// 	//next calculate the read address vector using dir
+
+// 	float read_head_address_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+//     for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+//     {
+//         for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//         {
+//             if( fabs(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j]) > buf->dir_increment )
+//             {
+//                 if(buf->m1m_variables->desired_dir[j] - buf->m1m_variables->current_dir[j] > 0)
+//                 {
+//                     buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] + buf->dir_increment;
+//                 }
+//                 else
+//                 {
+//                     buf->m1m_variables->current_dir[j] = buf->m1m_variables->current_dir[j] - buf->dir_increment;
+//                 }
+//             }
+//             else
+//             {
+//                 buf->m1m_variables->current_dir[j] = buf->m1m_variables->desired_dir[j];
+//             }
+            
+//             buf->m1m_variables->float_read_head_address[j] += buf->m1m_variables->current_dir[j];
+
+//             if( buf->m1m_variables->float_read_head_address[j] > buf->m1m_variables->current_buffer_size )
+//             {
+//                 buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] - buf->m1m_variables->current_buffer_size;
+//             }
+
+//             if( buf->m1m_variables->float_read_head_address[j] < 0 )
+//             {
+//                 buf->m1m_variables->float_read_head_address[j] = buf->m1m_variables->float_read_head_address[j] + buf->m1m_variables->current_buffer_size;
+//             }
+
+//             read_head_address_vector[j][i] = buf->m1m_variables->float_read_head_address[j];
+//         }
+
+//     }
+
+
+// 	//next calculate the read head volume based on collision detection	
+// 	//there is no colission because tehre is no write head in hold mode
+// 	//so the volume vecotrs are all 1. 
+// 	float collision_zone_size = 500.0;
+// 	float dead_zone_distance = 0;
+// 	float read_head_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+//     for(uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++)
+//     {
+//         for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//         {
+//             read_head_volume_vector[j][i] = 1.0;
+//         }
+//     }
+
+// 	//calculate the write head volume vector
+// 	//there is no write head and it should already be muted
+
+// 	//the hold_volume_vector is 1 - write_head_volume_vector
+// 	float hold_volume_vector[ HOPE_DSP_BUFFER_SIZE ];
+// 	if( buf->m1m_variables->hold_mode)
+// 	{
+// 		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 		{
+// 			hold_volume_vector[i] = 1.0 - write_head_volume_vector[i];
+// 		}
+
+// 	}
+// 	else
+// 	{
+// 		for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+// 		{
+// 			hold_volume_vector[i] = 0;
+// 		}
+// 	}
+
+// 	//calculate the feedback volume vector
+// 	float feedback_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float temp_desired_feedback_volume[ CT5_M1M_N_READ_HEADS ];
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume[j];
+//         if( buf->m1m_variables->use_feedback_volume_override[j] )
+//         {
+//             temp_desired_feedback_volume[j] = buf->m1m_variables->desired_feedback_volume_override[j];
+//         }
+//     }
+
+// 	// if( buf->m1m_variables->use_feedback_volume_override )
+// 	// {
+// 	// 	temp_desired_feedback_volume = buf->m1m_variables->desired_feedback_volume_override;
+// 	// }
+// 	float temp_fb_increment[ CT5_M1M_N_READ_HEADS ];
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         temp_fb_increment[j] = ( temp_desired_feedback_volume[j] - buf->m1m_variables->current_feedback_volume[j] )/HOPE_DSP_BUFFER_SIZE;       
+//     }
+
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+//         {
+//             feedback_volume_vector[j][i] = buf->m1m_variables->current_feedback_volume[j] + ((i + 1) * temp_fb_increment[j]);
+//             //clamp the value between 0 and 1
+//             if( feedback_volume_vector[j][i] > 1.0 )
+//             {
+//                 feedback_volume_vector[j][i] = 1.0;
+//             }
+//             else if( feedback_volume_vector[j][i] < 0.0 )
+//             {
+//                 feedback_volume_vector[j][i] = 0.0;
+//             }
+//         }
+//         buf->m1m_variables->current_feedback_volume[j] = feedback_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+//     }
+
+// 	//now we need the actual audio signals
+// 	//use linear interpolation to assemble read data
+// 	float read_head_data_left[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float read_head_data_right[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+
+//     float temp_feedback_sum_left = 0;
+//     float temp_feedback_sum_right = 0;
+//     float alpha, beta;
+// 	uint32_t low_address, high_address;
+//     for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//     {
+//         temp_feedback_sum_left = 0;
+//         temp_feedback_sum_right = 0;
+
+//         for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//         {
+//             low_address = (uint32_t)read_head_address_vector[j][i];
+//             high_address = (uint32_t)read_head_address_vector[j][i] + 1;
+//             if( high_address >= buf->m1m_variables->current_buffer_size )
+//             {
+//                 high_address = high_address - buf->m1m_variables->current_buffer_size;
+//             }
+
+//             alpha = read_head_address_vector[j][i] - low_address;
+//             beta = 1.0 - alpha;
+
+//             read_head_data_left[j][i] = 
+//                     beta * (*(low_address + buf->left_channel_physical_memory_start_address)) 
+//                 + 	alpha * (*((high_address + buf->left_channel_physical_memory_start_address))) ;
+        
+//             read_head_data_left[j][i] *= read_head_volume_vector[j][i];
+
+//             temp_feedback_sum_left += read_head_data_left[j][i] * feedback_volume_vector[j][i];
+
+//             read_head_data_right[j][i] = 
+//             beta * (*(low_address + buf->right_channel_physical_memory_start_address))
+//             + 	alpha * (*((high_address + buf->right_channel_physical_memory_start_address))) ;
+            
+//             read_head_data_right[j][i] *= read_head_volume_vector[j][i];
+            
+//             temp_feedback_sum_right += read_head_data_right[j][i] * feedback_volume_vector[j][i];
+
+//         }
+// 		//add the hpf and lpf here
+// 		//the hpf is mostly to eliminate the dc offset and sub audio frequencies
+	
+// 		temp_feedback_sum_left = biquad_process_sample( & left_channel_20Hz_hpf_biquad, temp_feedback_sum_left );
+// 		temp_feedback_sum_right = biquad_process_sample( & right_channel_20Hz_hpf_biquad, temp_feedback_sum_right );
+
+// 		//the lpf is to make it so the echoes shifting up dont get too piercing
+// 		temp_feedback_sum_left = biquad_process_sample( & left_channel_shrill_lpf_biquad, temp_feedback_sum_left );
+// 		temp_feedback_sum_right = biquad_process_sample( & right_channel_shrill_lpf_biquad, temp_feedback_sum_right );
+        
+// 		//the compressor (one style)
+//         // temp_feedback_sum_left *= 0.33333334f;
+//         // float temp_cubed = temp_feedback_sum_left * temp_feedback_sum_left * temp_feedback_sum_left;
+//         // temp_feedback_sum_left = ( 1.5f * temp_feedback_sum_left ) - ( 0.5f * temp_cubed );
+	    
+//         // temp_feedback_sum_right *= 0.33333334f;
+//         // temp_cubed = temp_feedback_sum_right * temp_feedback_sum_right * temp_feedback_sum_right;
+//         // temp_feedback_sum_right = ( 1.5f * temp_feedback_sum_right ) - ( 0.5f * temp_cubed );
+
+// 		//another type of soft clip
+// 		float drive = 1;
+
+// 		temp_feedback_sum_left = ( temp_feedback_sum_left * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_left) );
+// 		temp_feedback_sum_right = ( temp_feedback_sum_right * drive ) / ( 1.0f + drive * fabsf(temp_feedback_sum_right) );
+
+// 		//clamp at +1 and -1
+// 		if( temp_feedback_sum_left > 1.0f )
+// 		{
+// 			temp_feedback_sum_left = 1.0f;
+// 		}
+// 		else if( temp_feedback_sum_left < -1.0f )
+// 		{
+// 			temp_feedback_sum_left = -1.0f;
+// 		}
+// 		if( temp_feedback_sum_right > 1.0f )
+// 		{
+// 			temp_feedback_sum_right = 1.0f;
+// 		}
+// 		else if( temp_feedback_sum_right < -1.0f )
+// 		{
+// 			temp_feedback_sum_right = -1.0f;
+// 		}
+
+//         //now write
+//         *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) = 
+//             temp_feedback_sum_left
+//             + input->left_channel_buffer[i] * write_head_volume_vector[i]
+//             + *((write_head_address_vector[i] + buf->left_channel_physical_memory_start_address)) * hold_volume_vector[i];
+            
+
+//         *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) =
+//             temp_feedback_sum_right
+//             + input->right_channel_buffer[i] * write_head_volume_vector[i]
+//             + *((write_head_address_vector[i] + buf->right_channel_physical_memory_start_address)) * hold_volume_vector[i];
+    
+
+//     }
+
+// 	//prepare the output
+// 	float output_volume_vector[ CT5_M1M_N_READ_HEADS ][ HOPE_DSP_BUFFER_SIZE ];
+// 	float temp_op_increment[ CT5_M1M_N_READ_HEADS ];
+    
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ ) 
+//     {
+//         temp_op_increment[j] = ( buf->m1m_variables->desired_output_volume[j] - buf->m1m_variables->current_output_volume[j] )/HOPE_DSP_BUFFER_SIZE;
+//     }
+    
+//     for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//     {
+//         for(uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++)
+//         {
+//             output_volume_vector[j][i] = 
+//                 buf->m1m_variables->current_output_volume[j] + ((i + 1) * temp_op_increment[j]);
+//             //clamp the value between 0 and 1
+//             if( output_volume_vector[j][i] > 1.0 )
+//             {
+//                 output_volume_vector[j][i] = 1.0;
+//             }
+//             else if( output_volume_vector[j][i] < 0.0 )
+//             {
+//                 output_volume_vector[j][i] = 0.0;
+//             }
+//         }
+//         buf->m1m_variables->current_output_volume[j] = output_volume_vector[j][HOPE_DSP_BUFFER_SIZE - 1];
+
+//     }
+
+//     float temp_output_left = 0;
+//     float temp_output_right = 0;
+// 	for( uint32_t i = 0; i < HOPE_DSP_BUFFER_SIZE; i++ )
+// 	{
+//         temp_output_left = 0;
+//         temp_output_right = 0;
+//         for( uint32_t j = 0;  j < CT5_M1M_N_READ_HEADS; j++ )
+//         {
+//             temp_output_left += read_head_data_left[j][i] * output_volume_vector[j][i];
+//             temp_output_right += read_head_data_right[j][i] * output_volume_vector[j][i];
+//         }
+// 		output->left_channel_buffer[i] = temp_output_left;
+// 		output->right_channel_buffer[i] = temp_output_right;
+// 	}
+
+// 	//the end?
+
+// }

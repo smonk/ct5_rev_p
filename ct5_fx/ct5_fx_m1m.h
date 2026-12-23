@@ -34,7 +34,7 @@ typedef struct{
 
     float float_read_head_address[CT5_M1M_N_READ_HEADS];
 
-        
+    uint32_t read_head_in_collision_zone[CT5_M1M_N_READ_HEADS];
 }m1m_variables_t;
 
 #endif
